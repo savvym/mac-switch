@@ -10,6 +10,11 @@ enum PrivilegedHelper {
 
     static func main() {
         let args = CommandLine.arguments
+        if args.count == 2 && args[1] == "--check-auth" {
+            guard geteuid() == 0 else { fail("Permission denied: administrator authorization is required.", code: 5) }
+            print("AUTHORIZED")
+            exit(0)
+        }
         guard args.count == 6, ["--apply", "--apply-wifi", "--validate"].contains(args[1]),
               MACAddress.validDevice(args[2]),
               let target = MACAddress.normalize(args[3]),

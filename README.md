@@ -29,6 +29,12 @@
 
 选择网卡，输入目标 MAC 或从列表中选择地址，确认修改并完成系统授权。
 
+如需免除每次切换时输入密码，可点击主界面左下角的 **启用免密** 完成一次初始化授权：应用会将 `MACSwitchHelper` 安装到 `/Library/PrivilegedHelperTools/local.savi.mac-switch.helper`（`root:wheel`），并在 `/private/etc/sudoers.d/mac-switch` 中仅为当前用户放行该组件（绑定 SHA-256 校验）。随时可在界面中一键 **撤销授权**，或手动清理：
+
+```bash
+sudo rm -f /private/etc/sudoers.d/mac-switch /Library/PrivilegedHelperTools/local.savi.mac-switch.helper
+```
+
 ## 注意事项
 
 - 改址支持取决于网卡及驱动。Wi-Fi 改址失败时，可尝试“重启 Wi-Fi 后修改”。

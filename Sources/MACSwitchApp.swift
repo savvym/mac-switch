@@ -1,6 +1,20 @@
 import SwiftUI
 import AppKit
 
+enum PasswordlessPrompt: Equatable {
+    case enable
+    case update
+    case revoke
+
+    var title: String {
+        switch self {
+        case .enable: return "启用免密切换？"
+        case .update: return "更新免密授权？"
+        case .revoke: return "撤销免密授权？"
+        }
+    }
+}
+
 @MainActor
 final class SwitchModel: ObservableObject {
     @Published var devices: [NetworkDevice] = []
@@ -15,9 +29,16 @@ final class SwitchModel: ObservableObject {
     @Published var confirmation = false
     @Published var restoring = false
     @Published var restartWiFi = false
+    @Published var passwordlessStatus: PasswordlessStatus = .notInstalled
+    @Published var passwordlessPrompt: PasswordlessPrompt?
     let demo = ProcessInfo.processInfo.arguments.contains("--demo")
     private let store: AddressLibraryStore
     private var loadFailed = false
+
+    var currentUsername: String { NSUserName() }
+    private var bundledHelperPath: String {
+        Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/MACSwitchHelper").path
+    }
 
     init() {
         let args = ProcessInfo.processInfo.arguments
@@ -86,6 +107,110 @@ final class SwitchModel: ObservableObject {
         if selected == nil {
             selectedID = devices.first?.id ?? ""
         }
+        refreshPasswordlessStatus()
+    }
+
+    func refreshPasswordlessStatus() {
+        if demo {
+            passwordlessStatus = .notInstalled
+            return
+        }
+        let helper = bundledHelperPath
+        Task {
+            let status = await Task.detached { PasswordlessAuth.status(bundledHelperPath: helper) }.value
+            passwordlessStatus = status
+        }
+    }
+
+    func enablePasswordless() {
+        guard !busy else { return }
+        if demo {
+            succeeded = false
+            message = "演示模式：未修改系统授权。"
+            details = ""
+            return
+        }
+        let helper = bundledHelperPath
+        guard FileManager.default.isExecutableFile(atPath: helper) else {
+            succeeded = false
+            message = "应用文件不完整：找不到改址组件，请重新构建。"
+            details = ""
+            return
+        }
+        guard let digest = PasswordlessAuth.sha256(fileAtPath: helper),
+              let script = PasswordlessAuth.installAppleScript(bundledHelperPath: helper,
+                                                               username: currentUsername,
+                                                               expectedSHA256: digest) else {
+            succeeded = false
+            message = "无法生成免密授权脚本，请检查当前用户名和应用路径。"
+            details = ""
+            return
+        }
+        busy = true
+        succeeded = false
+        details = ""
+        message = "正在等待系统授权并配置免密切换…"
+        Task {
+            let result = await Task.detached { ChangeCommand.run(script: script) }.value
+            let status = await Task.detached { PasswordlessAuth.status(bundledHelperPath: helper) }.value
+            passwordlessStatus = status
+            busy = false
+            if result.status == 0 && status == .active {
+                succeeded = true
+                message = "免密授权已启用，后续切换 MAC 地址无需再输入密码。"
+                details = ""
+            } else if result.status != 0 {
+                let lower = result.output.lowercased()
+                if lower.contains("-128") || lower.contains("user canceled") || lower.contains("user cancelled") {
+                    message = "已取消管理员授权，未修改免密设置。"
+                } else {
+                    message = ChangeCommand.failureMessage(result.output)
+                }
+                details = result.output.isEmpty ? "命令退出状态：\(result.status)" : result.output
+            } else {
+                let check = await Task.detached { PasswordlessAuth.checkAuthorization() }.value
+                message = "授权文件已写入，但免密校验未通过。请确认 /etc/sudoers 已包含 /private/etc/sudoers.d。"
+                details = check.output.isEmpty ? "校验退出状态：\(check.status)" : check.output
+            }
+        }
+    }
+
+    func revokePasswordless() {
+        guard !busy else { return }
+        if demo {
+            succeeded = false
+            message = "演示模式：未修改系统授权。"
+            details = ""
+            return
+        }
+        let helper = bundledHelperPath
+        let script = PasswordlessAuth.uninstallAppleScript()
+        busy = true
+        succeeded = false
+        details = ""
+        message = "正在撤销免密授权…"
+        Task {
+            let result = await Task.detached { ChangeCommand.run(script: script) }.value
+            let status = await Task.detached { PasswordlessAuth.status(bundledHelperPath: helper) }.value
+            passwordlessStatus = status
+            busy = false
+            if result.status == 0 && status == .notInstalled {
+                succeeded = true
+                message = "已撤销免密授权，后续切换将重新要求输入管理员密码。"
+                details = ""
+            } else if result.status != 0 {
+                let lower = result.output.lowercased()
+                if lower.contains("-128") || lower.contains("user canceled") || lower.contains("user cancelled") {
+                    message = "已取消管理员授权，未撤销免密设置。"
+                } else {
+                    message = "撤销免密授权失败，请查看详细信息。"
+                }
+                details = result.output.isEmpty ? "命令退出状态：\(result.status)" : result.output
+            } else {
+                message = "撤销命令已执行，但仍检测到授权文件，请查看详细信息。"
+                details = result.output
+            }
+        }
     }
 
     func selectionChanged() {
@@ -123,7 +248,7 @@ final class SwitchModel: ObservableObject {
             return
         }
         guard updateLibrary({ $0.observe(current) }) else { return }
-        let helper = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/MACSwitchHelper").path
+        let helper = bundledHelperPath
         guard FileManager.default.isExecutableFile(atPath: helper) else {
             succeeded = false
             message = "应用文件不完整：找不到改址组件，请重新构建。"
@@ -134,12 +259,37 @@ final class SwitchModel: ObservableObject {
                                                      registryID: current.registryID,
                                                      expected: current.address, helperPath: helper,
                                                      restartWiFi: shouldRestart) else { return }
+        let tryPasswordless = passwordlessStatus == .active
         busy = true
         succeeded = false
         details = ""
-        message = "正在等待系统授权并修改…"
+        message = tryPasswordless ? "正在修改网卡地址…" : "正在等待系统授权并修改…"
         Task {
-            let result = await Task.detached { ChangeCommand.run(script: script) }.value
+            let result: CommandResult
+            if tryPasswordless {
+                let matches = await Task.detached { PasswordlessAuth.installedHelperMatches(bundledHelperPath: helper) }.value
+                if matches,
+                   let sudoResult = await Task.detached(operation: {
+                       PasswordlessAuth.runPasswordlessApply(device: current.name, address: mac,
+                                                             registryID: current.registryID,
+                                                             expected: current.address,
+                                                             restartWiFi: shouldRestart)
+                   }).value {
+                    if PasswordlessAuth.requiresPasswordFallback(sudoResult) {
+                        message = "免密授权不可用，正在请求系统授权并修改…"
+                        result = await Task.detached { ChangeCommand.run(script: script) }.value
+                        passwordlessStatus = await Task.detached { PasswordlessAuth.status(bundledHelperPath: helper) }.value
+                    } else {
+                        result = sudoResult
+                    }
+                } else {
+                    message = "免密组件需要同步，正在请求系统授权并修改…"
+                    result = await Task.detached { ChangeCommand.run(script: script) }.value
+                    passwordlessStatus = await Task.detached { PasswordlessAuth.status(bundledHelperPath: helper) }.value
+                }
+            } else {
+                result = await Task.detached { ChangeCommand.run(script: script) }.value
+            }
             message = "正在读取网卡地址并验证…"
             try? await Task.sleep(nanoseconds: current.isWiFi ? 3_000_000_000 : 1_000_000_000)
             let fresh = NetworkInventory.read()
@@ -193,7 +343,30 @@ struct MainView: View {
             Button("取消", role: .cancel) {}
             Button("继续") { model.apply() }
         } message: {
-            Text("\(model.selected?.displayName ?? "")\n\(model.proposedAddress)\n\n\(model.selected?.isWiFi == true && model.restartWiFi ? "将关闭并重新打开 Wi-Fi，当前无线连接会中断。" : "可能短暂断网。")系统将请求管理员授权。重新插拔或重启后，地址可能恢复。")
+            Text("\(model.selected?.displayName ?? "")\n\(model.proposedAddress)\n\n\(model.selected?.isWiFi == true && model.restartWiFi ? "将关闭并重新打开 Wi-Fi，当前无线连接会中断。" : "可能短暂断网。")\(model.passwordlessStatus == .active ? "已启用免密授权，无需输入密码。" : "系统将请求管理员授权。")重新插拔或重启后，地址可能恢复。")
+        }
+        .alert(model.passwordlessPrompt?.title ?? "",
+               isPresented: Binding(get: { model.passwordlessPrompt != nil },
+                                    set: { if !$0 { model.passwordlessPrompt = nil } }),
+               presenting: model.passwordlessPrompt) { prompt in
+            Button("取消", role: .cancel) {}
+            switch prompt {
+            case .enable:
+                Button("授权并启用") { model.enablePasswordless() }
+            case .update:
+                Button("重新授权") { model.enablePasswordless() }
+            case .revoke:
+                Button("撤销", role: .destructive) { model.revokePasswordless() }
+            }
+        } message: { prompt in
+            switch prompt {
+            case .enable:
+                Text("将在 /Library/PrivilegedHelperTools 安装受保护的改址组件，并为当前用户（\(model.currentUsername)）写入仅限该组件的免密授权规则。\n\n只需本次输入管理员密码，之后切换 MAC 地址将不再弹窗输入密码，随时可在此撤销。")
+            case .update:
+                Text("检测到当前应用的改址组件与系统已安装版本不一致或授权配置异常。\n\n重新输入一次管理员密码即可同步更新并恢复免密切换。")
+            case .revoke:
+                Text("将移除已安装的受保护改址组件与 /private/etc/sudoers.d/mac-switch 规则。\n\n撤销后，每次切换 MAC 地址将重新要求输入管理员密码。")
+            }
         }
     }
 
@@ -325,8 +498,49 @@ struct MainView: View {
                 }.accessibilityIdentifier("resultStatus")
             }
             Spacer(minLength: 0)
+            Divider()
+            passwordlessFooter
         }
         .padding(28)
+    }
+
+    private var passwordlessFooter: some View {
+        HStack(spacing: 10) {
+            switch model.passwordlessStatus {
+            case .active:
+                Label("已启用免密切换", systemImage: "checkmark.shield.fill")
+                    .font(.caption).foregroundStyle(.green)
+                    .help("已安装受保护的授权组件，切换 MAC 地址无需再输入密码")
+                Spacer()
+                Button("撤销授权") { model.passwordlessPrompt = .revoke }
+                    .controlSize(.small)
+                    .disabled(model.busy)
+                    .accessibilityIdentifier("revokePasswordless")
+            case .needsUpdate:
+                Label("免密授权需要更新", systemImage: "exclamationmark.shield.fill")
+                    .font(.caption).foregroundStyle(.orange)
+                    .help("应用组件已更新或授权配置不完整，需重新授权同步")
+                Spacer()
+                Button("撤销") { model.passwordlessPrompt = .revoke }
+                    .controlSize(.small)
+                    .disabled(model.busy)
+                    .accessibilityIdentifier("revokePasswordless")
+                Button("重新授权") { model.passwordlessPrompt = .update }
+                    .controlSize(.small)
+                    .disabled(model.busy)
+                    .accessibilityIdentifier("updatePasswordless")
+            case .notInstalled:
+                Label("免密切换未启用", systemImage: "lock.shield")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .help("初始化授权一次后，后续切换 MAC 地址无需再输入管理员密码")
+                Spacer()
+                Button("启用免密") { model.passwordlessPrompt = .enable }
+                    .controlSize(.small)
+                    .disabled(model.busy)
+                    .accessibilityIdentifier("enablePasswordless")
+            }
+        }
+        .accessibilityIdentifier("passwordlessFooter")
     }
 }
 

@@ -2,6 +2,7 @@ import Foundation
 import Darwin
 import SystemConfiguration
 import IOKit
+import CryptoKit
 
 enum MACAddress {
     static func normalize(_ input: String) -> String? {
@@ -172,6 +173,11 @@ enum ChangeCommand {
         "'" + text.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
+    static func appleScript(forShellCommand command: String) -> String {
+        let escaped = command.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+        return "do shell script \"\(escaped)\" with administrator privileges"
+    }
+
     static func appleScript(device: String, address: String, registryID: UInt64,
                             expected: String, helperPath: String, restartWiFi: Bool = false) -> String? {
         guard MACAddress.validDevice(device), let mac = MACAddress.normalize(address),
@@ -179,14 +185,16 @@ enum ChangeCommand {
               helperPath.hasPrefix("/"), !helperPath.contains("\n") else { return nil }
         let command = [helperPath, restartWiFi ? "--apply-wifi" : "--apply", device, mac, String(registryID), before]
             .map(shellQuote).joined(separator: " ")
-        let escaped = command.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
-        return "do shell script \"\(escaped)\" with administrator privileges"
+        return appleScript(forShellCommand: command)
     }
 
-    static func run(script: String) -> CommandResult {
+    static func runProcess(_ executable: String, arguments: [String]) -> CommandResult {
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        process.arguments = ["-e", script]
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        var environment = ProcessInfo.processInfo.environment
+        environment["LC_ALL"] = "C"
+        process.environment = environment
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = pipe
@@ -201,8 +209,24 @@ enum ChangeCommand {
         }
     }
 
+    static func run(script: String) -> CommandResult {
+        runProcess("/usr/bin/osascript", arguments: ["-e", script])
+    }
+
     static func failureMessage(_ output: String) -> String {
         let text = output.lowercased()
+        if text.contains("helper_hash_mismatch") {
+            return "授权期间应用组件发生变化，已中止安装，请重试。"
+        }
+        if text.contains("invalid_helper_dir") || text.contains("invalid_sudoers_dir") {
+            return "系统授权目录状态异常（检测到符号链接），已中止安装。"
+        }
+        if text.contains("visudo") || text.contains("syntax error") {
+            return "免密规则语法校验未通过，未修改系统配置。"
+        }
+        if text.contains("a password is required") || text.contains("password is required") {
+            return "免密授权未生效或已失效，请重新启用免密授权。"
+        }
         if text.contains("wifi_restore_failed") {
             return "未能重新打开 Wi-Fi，请在系统设置中手动打开。"
         }
@@ -231,5 +255,171 @@ enum ChangeCommand {
             return "网卡已断开或接口不存在，请刷新设备列表。"
         }
         return "修改失败，请查看系统返回的详细信息。"
+    }
+}
+
+enum PasswordlessStatus: Equatable, Sendable {
+    case notInstalled
+    case active
+    case needsUpdate
+}
+
+enum PasswordlessAuth {
+    static let helperDirectory = "/Library/PrivilegedHelperTools"
+    static let installedHelperPath = "/Library/PrivilegedHelperTools/local.savi.mac-switch.helper"
+    static let sudoersDirectory = "/private/etc/sudoers.d"
+    static let sudoersPath = "/private/etc/sudoers.d/mac-switch"
+
+    static func validUsername(_ username: String) -> Bool {
+        guard (1...64).contains(username.count), username != "ALL" else { return false }
+        return username.range(of: "^[A-Za-z0-9_][A-Za-z0-9._-]*$", options: .regularExpression) != nil
+    }
+
+    static func validSHA256(_ digest: String) -> Bool {
+        digest.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil
+    }
+
+    static func sha256(fileAtPath path: String) -> String? {
+        guard let handle = FileHandle(forReadingAtPath: path) else { return nil }
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while true {
+            let chunk = (try? handle.read(upToCount: 65536)) ?? Data()
+            if chunk.isEmpty { break }
+            hasher.update(data: chunk)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func sudoersContent(username: String, sha256: String) -> String? {
+        guard validUsername(username), validSHA256(sha256) else { return nil }
+        return [
+            "# Managed by MAC Switch (local.savi.mac-switch)",
+            "Defaults!\(installedHelperPath) !requiretty",
+            "\(username) ALL=(root) NOPASSWD: sha256:\(sha256) \(installedHelperPath)"
+        ].joined(separator: "\n") + "\n"
+    }
+
+    static func installShellScript(bundledHelperPath: String, username: String, expectedSHA256: String) -> String? {
+        guard bundledHelperPath.hasPrefix("/"), !bundledHelperPath.contains("\n"),
+              let sudoers = sudoersContent(username: username, sha256: expectedSHA256) else { return nil }
+        let lines = sudoers.split(separator: "\n", omittingEmptySubsequences: true)
+            .map { ChangeCommand.shellQuote(String($0)) }
+            .joined(separator: " ")
+        let qSrc = ChangeCommand.shellQuote(bundledHelperPath)
+        let qHash = ChangeCommand.shellQuote(expectedSHA256)
+        let qDir = ChangeCommand.shellQuote(helperDirectory)
+        let qDst = ChangeCommand.shellQuote(installedHelperPath)
+        let qSudoDir = ChangeCommand.shellQuote(sudoersDirectory)
+        let qSudoDst = ChangeCommand.shellQuote(sudoersPath)
+        return [
+            "set -eu",
+            "umask 077",
+            "HELPER_DIR=\(qDir)",
+            "HELPER_DST=\(qDst)",
+            "SUDOERS_DIR=\(qSudoDir)",
+            "SUDOERS_DST=\(qSudoDst)",
+            "TMP_HELPER=\"$HELPER_DIR/.local.savi.mac-switch.helper.$$\"",
+            "TMP_SUDOERS=\"$SUDOERS_DIR/.mac-switch.$$\"",
+            "cleanup() { /bin/rm -f \"$TMP_HELPER\" \"$TMP_SUDOERS\"; }",
+            "trap cleanup EXIT",
+            "if [ -L \"$HELPER_DIR\" ]; then echo 'INVALID_HELPER_DIR: Helper directory cannot be a symlink.' >&2; exit 10; fi",
+            "if [ ! -d \"$HELPER_DIR\" ]; then /usr/bin/install -d -o root -g wheel -m 1755 \"$HELPER_DIR\"; fi",
+            "if [ -L \"$SUDOERS_DIR\" ]; then echo 'INVALID_SUDOERS_DIR: sudoers.d cannot be a symlink.' >&2; exit 11; fi",
+            "if [ ! -d \"$SUDOERS_DIR\" ]; then /usr/bin/install -d -o root -g wheel -m 0755 \"$SUDOERS_DIR\"; fi",
+            "/bin/rm -f \"$TMP_HELPER\" \"$TMP_SUDOERS\"",
+            "/usr/bin/install -o root -g wheel -m 0755 \(qSrc) \"$TMP_HELPER\"",
+            "ACTUAL_HASH=$(/usr/bin/shasum -a 256 \"$TMP_HELPER\" | /usr/bin/awk '{print $1}')",
+            "if [ \"$ACTUAL_HASH\" != \(qHash) ]; then echo 'HELPER_HASH_MISMATCH: Helper binary changed during authorization.' >&2; exit 12; fi",
+            "/bin/mv -f \"$TMP_HELPER\" \"$HELPER_DST\"",
+            "/usr/bin/printf '%s\\n' \(lines) > \"$TMP_SUDOERS\"",
+            "/usr/sbin/chown root:wheel \"$TMP_SUDOERS\"",
+            "/bin/chmod 0440 \"$TMP_SUDOERS\"",
+            "/usr/sbin/visudo -cf \"$TMP_SUDOERS\" >/dev/null",
+            "/bin/mv -f \"$TMP_SUDOERS\" \"$SUDOERS_DST\""
+        ].joined(separator: "; ")
+    }
+
+    static func installAppleScript(bundledHelperPath: String, username: String, expectedSHA256: String) -> String? {
+        guard let shell = installShellScript(bundledHelperPath: bundledHelperPath,
+                                             username: username,
+                                             expectedSHA256: expectedSHA256) else { return nil }
+        return ChangeCommand.appleScript(forShellCommand: shell)
+    }
+
+    static func uninstallShellScript() -> String {
+        "set -eu; /bin/rm -f \(ChangeCommand.shellQuote(sudoersPath)) \(ChangeCommand.shellQuote(installedHelperPath))"
+    }
+
+    static func uninstallAppleScript() -> String {
+        ChangeCommand.appleScript(forShellCommand: uninstallShellScript())
+    }
+
+    private static func lstatInfo(_ path: String) -> stat? {
+        var info = stat()
+        guard lstat(path, &info) == 0 else { return nil }
+        return info
+    }
+
+    static func isSecureInstalledHelper(at path: String = installedHelperPath,
+                                        directory: String = helperDirectory) -> Bool {
+        guard let dirInfo = lstatInfo(directory),
+              (dirInfo.st_mode & S_IFMT) == S_IFDIR,
+              dirInfo.st_uid == 0,
+              (dirInfo.st_mode & 0o022) == 0 else { return false }
+        guard let fileInfo = lstatInfo(path),
+              (fileInfo.st_mode & S_IFMT) == S_IFREG,
+              fileInfo.st_uid == 0,
+              fileInfo.st_gid == 0,
+              (fileInfo.st_mode & 0o022) == 0,
+              (fileInfo.st_mode & 0o111) != 0 else { return false }
+        return true
+    }
+
+    static func installedHelperMatches(bundledHelperPath: String,
+                                       installedPath: String = installedHelperPath,
+                                       directory: String = helperDirectory) -> Bool {
+        guard isSecureInstalledHelper(at: installedPath, directory: directory),
+              let expected = sha256(fileAtPath: bundledHelperPath),
+              let actual = sha256(fileAtPath: installedPath) else { return false }
+        return expected == actual
+    }
+
+    static func checkAuthorization() -> CommandResult {
+        ChangeCommand.runProcess("/usr/bin/sudo", arguments: ["-k", "-n", "--", installedHelperPath, "--check-auth"])
+    }
+
+    static func status(bundledHelperPath: String) -> PasswordlessStatus {
+        let helperExists = lstatInfo(installedHelperPath) != nil
+        let sudoersExists = lstatInfo(sudoersPath) != nil
+        guard helperExists || sudoersExists else { return .notInstalled }
+        guard installedHelperMatches(bundledHelperPath: bundledHelperPath) else { return .needsUpdate }
+        let check = checkAuthorization()
+        if check.status == 0 && check.output.contains("AUTHORIZED") {
+            return .active
+        }
+        return .needsUpdate
+    }
+
+    static func sudoApplyArguments(device: String, address: String, registryID: UInt64,
+                                   expected: String, restartWiFi: Bool = false) -> [String]? {
+        guard MACAddress.validDevice(device), let mac = MACAddress.normalize(address),
+              let before = MACAddress.normalize(expected), registryID > 0 else { return nil }
+        return ["-k", "-n", "--", installedHelperPath,
+                restartWiFi ? "--apply-wifi" : "--apply",
+                device, mac, String(registryID), before]
+    }
+
+    static func runPasswordlessApply(device: String, address: String, registryID: UInt64,
+                                     expected: String, restartWiFi: Bool = false) -> CommandResult? {
+        guard let arguments = sudoApplyArguments(device: device, address: address, registryID: registryID,
+                                                 expected: expected, restartWiFi: restartWiFi) else { return nil }
+        return ChangeCommand.runProcess("/usr/bin/sudo", arguments: arguments)
+    }
+
+    static func requiresPasswordFallback(_ result: CommandResult) -> Bool {
+        guard result.status != 0 else { return false }
+        let text = result.output.lowercased()
+        return text.contains("a password is required") || text.contains("password is required")
     }
 }

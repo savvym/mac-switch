@@ -43,9 +43,86 @@ enum CoreTests {
         precondition(ChangeCommand.failureMessage("execution error: ifconfig: ioctl (SIOCAIFADDR): Can't assign requested address (1)").contains("拒绝"))
         precondition(ChangeCommand.failureMessage("interface en5 does not exist").contains("断开"))
         precondition(ChangeCommand.failureMessage("WIFI_RESTORE_FAILED").contains("手动打开"))
+        precondition(ChangeCommand.failureMessage("HELPER_HASH_MISMATCH").contains("变化"))
+        precondition(ChangeCommand.failureMessage("INVALID_HELPER_DIR").contains("符号链接"))
+        precondition(ChangeCommand.failureMessage("visudo: syntax error").contains("语法"))
+        precondition(ChangeCommand.failureMessage("sudo: a password is required").contains("免密"))
         precondition(ChangeCommand.appleScript(device: "en0", address: "021122334455", registryID: 42,
                                               expected: "00:11:22:33:44:55", helperPath: "/tmp/Helper",
                                               restartWiFi: true)!.contains("'--apply-wifi'"))
+
+        let sampleHash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        for good in ["savi", "john.doe", "user_1", "a-b", "0user"] {
+            precondition(PasswordlessAuth.validUsername(good), "Expected valid username: \(good)")
+        }
+        for bad in ["", "ALL", "-savi", "%admin", ".hidden", "savi;id", "savi\nroot", "savi ALL", "savi:wheel", String(repeating: "a", count: 65)] {
+            precondition(!PasswordlessAuth.validUsername(bad), "Expected invalid username: \(bad)")
+        }
+        precondition(PasswordlessAuth.validSHA256(sampleHash))
+        precondition(!PasswordlessAuth.validSHA256(sampleHash.uppercased()))
+        precondition(!PasswordlessAuth.validSHA256(String(sampleHash.dropLast())))
+        precondition(!PasswordlessAuth.validSHA256(sampleHash + "0"))
+        precondition(!PasswordlessAuth.validSHA256(String(repeating: "g", count: 64)))
+
+        let sudoers = PasswordlessAuth.sudoersContent(username: "savi", sha256: sampleHash)!
+        precondition(sudoers.contains("NOPASSWD: sha256:\(sampleHash) \(PasswordlessAuth.installedHelperPath)"))
+        precondition(PasswordlessAuth.sudoersContent(username: "savi;id", sha256: sampleHash) == nil)
+        precondition(PasswordlessAuth.sudoersContent(username: "savi", sha256: "bad") == nil)
+        do {
+            let visudo = Process()
+            visudo.executableURL = URL(fileURLWithPath: "/usr/sbin/visudo")
+            visudo.arguments = ["-cf", "-"]
+            let input = Pipe()
+            let output = Pipe()
+            visudo.standardInput = input
+            visudo.standardOutput = output
+            visudo.standardError = output
+            try! visudo.run()
+            input.fileHandleForWriting.write(Data(sudoers.utf8))
+            try! input.fileHandleForWriting.close()
+            let resultText = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            visudo.waitUntilExit()
+            precondition(visudo.terminationStatus == 0, "visudo rejected generated sudoers: \(resultText)")
+        }
+
+        let installShell = PasswordlessAuth.installShellScript(bundledHelperPath: "/tmp/My App's/MACSwitchHelper",
+                                                               username: "savi",
+                                                               expectedSHA256: sampleHash)!
+        precondition(installShell.contains("'/tmp/My App'\\''s/MACSwitchHelper'"))
+        precondition(installShell.contains("/usr/sbin/visudo -cf"))
+        precondition(installShell.contains("HELPER_HASH_MISMATCH"))
+        precondition(PasswordlessAuth.installShellScript(bundledHelperPath: "relative/path", username: "savi", expectedSHA256: sampleHash) == nil)
+        precondition(PasswordlessAuth.installShellScript(bundledHelperPath: "/tmp/bad\npath", username: "savi", expectedSHA256: sampleHash) == nil)
+        let uninstallShell = PasswordlessAuth.uninstallShellScript()
+        precondition(uninstallShell.contains(PasswordlessAuth.sudoersPath) && uninstallShell.contains(PasswordlessAuth.installedHelperPath))
+        for script in [installShell, uninstallShell] {
+            let check = ChangeCommand.runProcess("/bin/sh", arguments: ["-n", "-c", script])
+            precondition(check.status == 0, "Shell syntax error: \(check.output)")
+        }
+        precondition(PasswordlessAuth.installAppleScript(bundledHelperPath: "/tmp/Helper", username: "savi", expectedSHA256: sampleHash)!.hasPrefix("do shell script \""))
+        precondition(PasswordlessAuth.uninstallAppleScript().hasPrefix("do shell script \""))
+
+        do {
+            let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("macswitch-test-\(UUID().uuidString)")
+            try! FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tmpDir) }
+            let sampleFile = tmpDir.appendingPathComponent("sample.bin")
+            try! Data("abc".utf8).write(to: sampleFile)
+            precondition(PasswordlessAuth.sha256(fileAtPath: sampleFile.path) == sampleHash)
+            precondition(PasswordlessAuth.sha256(fileAtPath: tmpDir.appendingPathComponent("missing").path) == nil)
+            precondition(!PasswordlessAuth.isSecureInstalledHelper(at: sampleFile.path, directory: tmpDir.path))
+        }
+
+        let sudoArgs = PasswordlessAuth.sudoApplyArguments(device: "en5", address: "021122334455", registryID: 42,
+                                                           expected: "00:11:22:33:44:55", restartWiFi: true)!
+        precondition(sudoArgs == ["-k", "-n", "--", PasswordlessAuth.installedHelperPath, "--apply-wifi",
+                                  "en5", "02:11:22:33:44:55", "42", "00:11:22:33:44:55"])
+        precondition(PasswordlessAuth.sudoApplyArguments(device: "en5;id", address: "02:11:22:33:44:55", registryID: 42,
+                                                         expected: "00:11:22:33:44:55") == nil)
+        precondition(PasswordlessAuth.requiresPasswordFallback(.init(status: 1, output: "sudo: a password is required")))
+        precondition(!PasswordlessAuth.requiresPasswordFallback(.init(status: 0, output: "")))
+        precondition(!PasswordlessAuth.requiresPasswordFallback(.init(status: 4, output: "STALE_ADDRESS")))
+        print("PASS: passwordless authorization validation, visudo check, shell syntax, SHA-256 and fallback checks.")
         func simulate(initiallyOn: Bool = true, failOff: Bool = false, failOnCount: Int = 0,
                       failChange: Bool = false, disconnect: Bool = false) -> (CommandResult, [String], Bool) {
             var powered = initiallyOn
@@ -113,7 +190,9 @@ enum CoreTests {
             let other = device.address == "02:11:22:33:44:55" ? "02:11:22:33:44:56" : "02:11:22:33:44:55"
             precondition(validate(name: device.name, registryID: device.registryID, expected: other).status == 4)
             precondition(validate(name: "en5;id", registryID: device.registryID, expected: device.address).status == 2)
-            print("PASS: helper read-only validation, disconnected/replaced device, changed address, invalid input.")
+            let checkAuth = ChangeCommand.runProcess(helper.path, arguments: ["--check-auth"])
+            precondition(checkAuth.status == 5 && checkAuth.output.contains("Permission denied"))
+            print("PASS: helper read-only validation, disconnected/replaced device, changed address, invalid input, auth check.")
         }
     }
 }
